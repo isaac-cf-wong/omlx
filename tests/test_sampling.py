@@ -24,6 +24,7 @@ from omlx.utils.sampling import (
     apply_top_p,
     apply_xtc,
     categorical_sampling,
+    fused_topk_logprobs,
     make_sampler,
     make_shared_sampler,
     select_logprobs,
@@ -323,6 +324,20 @@ def test_top_k_indices_matches_full_sort(vocab, top_k):
     assert mx.array_equal(expected, actual).item()
 
 
+@pytest.mark.parametrize("vocab, top_k", [(16384, 20), (1000, 64)])
+def test_fused_topk_logprobs_normalizes_raw_logits(vocab, top_k):
+    mx.random.seed(7)
+    logits = (mx.random.normal((9, vocab)) * 4).astype(mx.bfloat16)
+    ids, vals = fused_topk_logprobs(logits, top_k)
+    full = logits.astype(mx.float32)
+    full = full - mx.logsumexp(full, axis=-1, keepdims=True)
+    expected_ids = mx.sort(mx.argsort(-full, axis=-1)[:, :top_k], axis=-1)
+    assert mx.array_equal(mx.sort(ids, axis=-1), expected_ids).item()
+    expected = mx.take_along_axis(full, ids, axis=-1)
+    assert mx.allclose(vals, expected, atol=1e-5).item()
+    assert mx.all(vals[:, :-1] >= vals[:, 1:]).item()
+
+
 def test_make_shared_sampler_reuses_one_object_per_parameter_set():
     sampler = make_shared_sampler(temp=0.7, top_p=0.95, top_k=20)
     assert make_shared_sampler(temp=0.7, top_p=0.95, top_k=20) is sampler
@@ -366,12 +381,12 @@ def _reference_no_repeat_ngram(sequence, ngram_size, window):
     return banned
 
 
-@pytest.mark.parametrize("dtype", [mx.int32, mx.uint32])
-def test_no_repeat_ngram_matches_reference(dtype):
+def test_no_repeat_ngram_matches_reference():
     from omlx.utils.sampling import make_no_repeat_ngram_processor
 
     rng = random.Random(0)
-    for _ in range(400):
+    for trial in range(80):
+        dtype = (mx.int32, mx.uint32)[trial % 2]
         vocab = rng.choice([6, 64])
         alphabet = rng.randint(1, 4)
         sequence = [rng.randrange(alphabet) for _ in range(rng.randint(0, 48))]

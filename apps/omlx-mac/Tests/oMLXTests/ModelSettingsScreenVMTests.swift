@@ -94,13 +94,21 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
     }
 
-    func testLightningMtpAdaptiveMaxDepthInWorkingProfile() {
+    func testLightningMtpAdaptiveMaxDepthInWorkingProfile() throws {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true
-        XCTAssertEqual(vm.currentSettingsDict()[ProfileSettingsKey.mtpAdaptiveMaxDepth]?.value as? Int, 3)
-        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["3", "4", "5", "6"])
+        XCTAssertNil(vm.currentSettingsDict()[ProfileSettingsKey.mtpAdaptiveMaxDepth])
+        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["", "3", "4", "5", "6", "7", "8"])
 
-        for depth in 3...6 {
+        // The model default must send JSON null, not omit the key.
+        var patch = ModelSettingsPatch()
+        patch.mtpAdaptiveMaxDepth = .some(Int(vm.mtpAdaptiveMaxDepth))
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
+        XCTAssertTrue(object?["mtp_adaptive_max_depth"] is NSNull)
+
+        for depth in 3...8 {
             vm.mtpAdaptiveMaxDepth = String(depth)
             let settings = vm.currentSettingsDict()
             XCTAssertEqual(settings[ProfileSettingsKey.mtpAdaptiveMaxDepth]?.value as? Int, depth)
@@ -390,8 +398,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
-        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "deepseek_v41",
-                     "minimax_m3", "minimax_m3_vl"] {
+        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
@@ -801,13 +809,11 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         var patch = ModelSettingsPatch()
         patch.deepseekV41EngramSsdOffload = true
         patch.deepseekV41CedPrefillEnabled = true
-        patch.qwen4GdnDecodeWideProj = true
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
         XCTAssertEqual(object?["deepseek_v41_engram_ssd_offload"] as? Bool, true)
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
-        XCTAssertEqual(object?["qwen4_gdn_decode_wide_proj"] as? Bool, true)
     }
 
     func testUndoingAnEditClearsTheUnsavedState() {
@@ -860,6 +866,15 @@ final class ModelSettingsScreenVMTests: XCTestCase {
             vm.workingSettingsBody()[ProfileSettingsKey.loraAdapter]?.value as? String,
             "/elsewhere/adapter"
         )
+    }
+
+    func testLoopCDIsSentOnlyForLoopedModels() {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "inkling2")
+        XCTAssertNil(vm.workingSettingsBody()[ProfileSettingsKey.loopcdEnabled])
+        vm.model = makeModel(id: "m", configModelType: "inkling2_loop")
+        vm.loopcdEnabled = true
+        XCTAssertEqual(vm.workingSettingsBody()[ProfileSettingsKey.loopcdEnabled]?.value as? Bool, true)
     }
 
     func testGPUPowerLimitSendsZeroWhenOff() throws {

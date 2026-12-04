@@ -7,6 +7,8 @@ to verify request/response formats without loading actual models.
 """
 
 import json
+import os
+import re
 import threading
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -69,6 +71,7 @@ class MockEmbeddingEngineImpl(EmbeddingEngine):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
         self._model = None  # Set as None but present
+        self._transformers = False
         self.calls: List[Dict[str, Any]] = []
 
     @property
@@ -138,9 +141,8 @@ class MockTokenizer:
         self.eos_token_id = 2
         self.bos_token_id = 1
 
-    def encode(self, text: str, add_special_tokens: bool | None = None) -> list[int]:
-        # Simple simulation: split by words
-        ids = [100 + i for i, _ in enumerate(text.split())]
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        ids = [100 + i for i, _ in enumerate(re.findall(r"\n|\S+", text))]
         return [self.bos_token_id, *ids] if add_special_tokens else ids
 
     def decode(self, tokens: List[int], skip_special_tokens: bool = True) -> str:
@@ -469,6 +471,7 @@ class TestHealthEndpoint:
         assert "status" in data
         assert "default_model" in data
         assert "engine_pool" in data
+        assert data["pid"] == os.getpid()
 
     def test_health_engine_pool_info(self, client):
         """Test that health response contains engine pool info."""
@@ -1193,6 +1196,34 @@ class TestCompletionEndpoint:
         assert response.status_code == 200
         assert mock_llm_engine.generate.call_args.kwargs["thinking_budget"] == 256
 
+    def test_completion_rejects_echo_and_logprobs(self, client):
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "echo": True,
+                "logprobs": 1,
+            },
+        )
+
+        assert response.status_code == 400
+        body = response.json()
+        message = body["error"]["message"]
+        assert "logprobs" in message
+        assert "echo" in message
+
+        stream_response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "stream": True,
+                "logprobs": 1,
+            },
+        )
+        assert stream_response.status_code == 400
+
 
 class TestChatCompletionEndpoint:
     """Tests for the /v1/chat/completions endpoint."""
@@ -1280,6 +1311,35 @@ class TestChatCompletionEndpoint:
         assert "model=test-model" in summaries[-1]
         assert "model=missing-model" not in summaries[-1]
         assert mock_engine_pool.release_calls == ["test-model"]
+        assert response.headers["x-omlx-serving-model"] == "test-model"
+        assert response.json()["serving_model_id"] == "test-model"
+
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "Hi"}]},
+            ),
+            ("/v1/completions", {"prompt": "Hi"}),
+        ],
+    )
+    def test_alias_request_has_no_serving_model_header(
+        self, client, mock_engine_pool, monkeypatch, path, body
+    ):
+        monkeypatch.setattr(
+            mock_engine_pool,
+            "resolve_model_id",
+            lambda model_id, *args, **kwargs: (
+                "test-model" if model_id == "my-alias" else model_id
+            ),
+        )
+
+        response = client.post(path, json={"model": "my-alias", **body})
+
+        assert response.status_code == 200
+        assert "x-omlx-serving-model" not in response.headers
+        assert "serving_model_id" not in response.json()
 
     def test_chat_completion_basic(self, client):
         """Test basic chat completion request."""
@@ -1547,13 +1607,19 @@ class TestChatCompletionEndpoint:
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "text,reasoning_tokens",
-    [("<think>Need to reason.</think>Hello!", 3), ("Just an answer.", 0)],
+    "text,completion_tokens,reasoning_tokens",
+    [
+        ("<think>\nNeed to reason.</think>Hello!", 5, 3),
+        ("<think>\nNeed to reason.</think>Hello!", 2, 2),
+        ("Just an answer.", 5, 0),
+    ],
 )
 def test_chat_usage_reports_reasoning_tokens(
-    client, mock_llm_engine, stream, text, reasoning_tokens
+    client, mock_llm_engine, stream, text, completion_tokens, reasoning_tokens
 ):
-    output = MockGenerationOutput(text=text, new_text=text)
+    output = MockGenerationOutput(
+        text=text, new_text=text, completion_tokens=completion_tokens
+    )
     payload = {
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -3059,7 +3125,10 @@ class TestErrorHandling:
             },
         )
 
-        assert response.status_code == 422  # Validation error
+        assert response.status_code == 400
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "invalid_request_error"
 
     def test_empty_messages(self, client):
         """Test error when messages is empty."""
